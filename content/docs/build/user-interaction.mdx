@@ -1,0 +1,172 @@
+---
+title: User interactions
+description: Let a Python tool pause the run while the user works in your application's own UI, then continue with the result.
+---
+import { Callout } from 'fumadocs-ui/components/callout';
+
+# User interactions
+
+Some tasks need the user in the middle of the work: to edit a draft, correct a table, or fill in a form. If you run `CugaAgent` behind your own application, a tool can pause the run while the user does this in your UI. The agent then continues with exactly what the user entered.
+
+<Callout type="info">
+Requires a CUGA release later than 0.4.7. User interactions work in the Python SDK only, with tools that you pass to `CugaAgent`.
+</Callout>
+
+To ask only for a yes or no before a tool runs, use [Tool approval](/docs/build/policies/tool-approval) instead.
+
+## How it works
+
+1. The agent calls your tool. The tool does its own work, for example it stores a draft, and returns a `UserInteraction`.
+2. The run pauses. `invoke()` returns, and `result.pending_interaction` describes what the tool asks for.
+3. Your application shows its own UI. It makes no calls to CUGA while the user works.
+4. Your application calls `invoke()` once more with an `InteractionResume`. Its `result` becomes the result of the tool, and the agent continues. The tool is not called again.
+
+## Example: review an email before it is sent
+
+In this example, the agent writes an email, the user edits it, and the agent sends the edited version. The function `email_editor` uses the terminal in place of your UI.
+
+```python title="main.py"
+import asyncio
+
+from cuga import CugaAgent, InteractionResume, UserInteraction
+from langchain_core.tools import tool
+
+OUTBOX = []  # stands in for your email service
+
+
+@tool
+def review_email(to: str, body: str) -> UserInteraction:
+    """Let the user review and edit an email. Returns the final 'to' and 'body'."""
+    return UserInteraction(kind="email_editor", data={"to": to, "body": body})
+
+
+# Only a tool with this mark can pause the run.
+review_email.metadata = {"user_interaction": True}
+
+
+@tool
+def send_email(to: str, body: str) -> str:
+    """Send an email."""
+    OUTBOX.append({"to": to, "body": body})
+    return "sent"
+
+
+def email_editor(draft: dict) -> dict | None:
+    """Replace this with your UI. Returns the edited email, or None if the user cancels."""
+    print(f"To: {draft['to']}\n{draft['body']}")
+    body = input("New text (Enter to keep it, 'cancel' to stop): ")
+    if body == "cancel":
+        return None
+    return {"to": draft["to"], "body": body or draft["body"]}
+
+
+async def main():
+    agent = CugaAgent(tools=[review_email, send_email])
+    thread_id = "user-42"
+
+    result = await agent.invoke(
+        "Write a short email to dana@example.com that moves our meeting to Friday. "
+        "Let me review it, then send my version.",
+        thread_id=thread_id,
+    )
+
+    # A task can pause more than once, so use a loop.
+    while result.pending_interaction:
+        pending = result.pending_interaction
+        email = email_editor(pending.data)
+        if email is None:
+            resume = InteractionResume(
+                id=pending.id, status="cancelled", reason="The user closed the editor."
+            )
+        else:
+            resume = InteractionResume(id=pending.id, status="resolved", result=email)
+        result = await agent.invoke(None, thread_id=thread_id, resume=resume)
+
+    print(result.answer)
+    print(OUTBOX)  # the email, as the user edited it
+
+
+asyncio.run(main())
+```
+
+If your application has more than one type of UI, use `pending.kind` to choose which one to show.
+
+## Mark the tool
+
+A tool can pause the run only if you set `metadata={"user_interaction": True}` on it. If a tool without the mark returns a `UserInteraction`, the call fails with `UserInteractionNotEnabledError` and the run does not pause.
+
+Mark only the tools that return a `UserInteraction`. In a block of code that the agent writes, a call to a marked tool runs alone, while calls to other tools can run in parallel.
+
+## What the tool sends
+
+`UserInteraction` has these fields:
+
+| Field | Description |
+| --- | --- |
+| `kind` | The name of the UI to show, for example `"email_editor"`. You choose it. |
+| `data` | A dictionary of JSON values that your UI needs to start. For large content, store it in your application and send only its ID. |
+| `expires_at` | Optional `datetime`. After this time, CUGA does not accept a `resolved` result. A time without a time zone is read as UTC. |
+
+`result.pending_interaction` has the same fields, and also `id`, `tool_name`, `tool_call_id` and `created_at`.
+
+## Resume the run
+
+| `status` | Use it when | What the agent gets |
+| --- | --- | --- |
+| `resolved` | The user finished | `result`, unchanged, as the result of the tool. Use JSON values. |
+| `cancelled` | The user closed the UI, or your application cannot show it | A message that the user cancelled, with your `reason` if you give one |
+| `expired` | The user did not finish in time | A message that the interaction expired, with your `reason` if you give one |
+
+CUGA does not resume the run by itself when `expires_at` passes. Your application must resume it with `expired` or `cancelled`.
+
+A thread can have one pending interaction at a time. These calls raise an error and change nothing:
+
+| Error | Cause |
+| --- | --- |
+| `InteractionPendingError` | You sent a new message while the thread waits for the user. Resume the interaction first. To discard it, use `cancelled`. |
+| `InteractionResumeError` | The interaction was already resumed, the ID is wrong, another resume of the thread is running, or you sent `resolved` after `expires_at`. |
+
+Import both errors from `cuga`. The check for two resumes at the same time, such as a double click, works inside one process. If you run several processes, send all resumes of a thread to the same one.
+
+## After a page reload
+
+Get the pending interaction again from its thread:
+
+```python
+pending = await agent.get_pending_interaction(thread_id)
+if pending:
+    ...  # show the UI again
+```
+
+By default, CUGA keeps the interaction in memory, so it is lost when the process stops. To keep it after a restart, use a persistent async checkpointer:
+
+```python
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+async with AsyncSqliteSaver.from_conn_string("threads.db") as saver:
+    agent = CugaAgent(tools=[review_email, send_email], checkpointer=saver)
+```
+
+## Streaming
+
+When a tool pauses the run, `stream()` ends with one update that contains the pending interaction:
+
+```python
+async for namespace, update in agent.stream("...", thread_id=thread_id):
+    if "pending_interaction" in update:
+        pending = update["pending_interaction"]
+```
+
+To continue, call `agent.stream(None, thread_id=thread_id, resume=...)` or `invoke()`.
+
+## Limitations
+
+- Results from OpenAPI and MCP tools cannot pause the run.
+- Sub-agents, in a supervisor or started with `spawn_agent`, cannot pause for the user.
+- E2B sandboxes are not supported. Use the local executor, which is the default, or execd with tool callbacks.
+
+## Related
+
+- [CugaAgent](/docs/build/cuga-agent): `invoke()`, `stream()` and `InvokeResult`
+- [Tools](/docs/build/tools): give the agent Python functions, OpenAPI services and MCP servers
+- [Example in the cuga-agent repository](https://github.com/cuga-project/cuga-agent/tree/main/docs/examples/user_interaction): edit a table, with a check that needs no API key
